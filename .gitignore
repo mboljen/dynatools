@@ -1,7 +1,9 @@
 lspost.cfile
 lspost.msg
 
+share/man/man1/dynaclean.1.gz
 share/man/man1/dynakeyzip.1.gz
+share/man/man1/dynaskin.1.gz
 share/man/man1/dynastack.1.gz
 share/man/man1/dynatimer.1.gz
 
