@@ -1,0 +1,269 @@
+#!/usr/bin/env perl
+#
+# Created:         Mon 2019-08-26 11:14:54 CEST (boljen)
+# Last Modified:   Sa 2026-11-28 07:07:54 CET (boljen)
+#
+# dynaclean:
+#   Cleans LS-DYNA working directories.
+
+use strict;
+use warnings;
+
+# Include modules
+use File::Spec::Functions qw(catfile rel2abs);
+use File::Slurp;
+use File::stat;
+use FindBin qw($Bin $Script);
+use File::HomeDir;
+use Getopt::Long qw(:config bundling);
+use POSIX qw(strftime);
+use Pod::Usage;
+use Term::ReadKey;
+
+# Initialization
+my @kill = ( '-' );
+my @keep = ( '-' );
+
+# Names of configuration files
+my $dynapurgerc = {
+    'incl' => [
+        catfile( $Bin, '..', 'etc', 'dynaclean.allow' ),
+        catfile( home(), '.dynaclean.allow' ),
+    ],
+    'excl' => [
+        catfile( $Bin, '..', 'etc', 'dynaclean.deny' ),
+        catfile( home(), '.dynaclean.deny' ),
+    ],
+};
+
+# Initialize variables
+my ( $dir, $force, $help, $man, @incl, @excl ) = qw / . 0 0 0 /;
+
+# Fetch command line options
+GetOptions(
+    "d|dir=s"     => \$dir,     # --dir=<path>
+    "h|help|?"    => \$help,    # --help
+    "man"         => \$man,     # --man
+    "f|force!"    => \$force,   # --force
+    "i|include=s" => \@incl,    # --include=<regex1>,<regex2>,...
+    "x|exclude=s" => \@excl,    # --exclude=<regex1>,<regex2>,...
+) or pod2usage(2);
+
+# Display help
+pod2usage(1) if $help;
+pod2usage(-exitval => 0, -verbose => 2) if $man;
+
+# Parse user-defined regular expressions
+@incl = split( /,/, join( ',', @incl ) );
+@excl = split( /,/, join( ',', @excl ) );
+
+# Read include patterns from configuration files
+for my $rcfile ( @{$dynapurgerc->{incl}} )
+{
+    next unless -f $rcfile;
+    for my $line (read_file($rcfile))
+    {
+        chomp $line;
+        next unless $line;
+        next if $line =~ /^#/;
+        push @incl, $line;
+    }
+}
+
+# Read exclude patterns from configuration files
+for my $rcfile ( @{$dynapurgerc->{excl}} )
+{
+    next unless -f $rcfile;
+    for my $line (read_file($rcfile))
+    {
+        chomp $line;
+        next unless $line;
+        next if $line =~ /^#/;
+        push @excl, $line;
+    }
+}
+
+# Determine absolute path
+$dir = rel2abs($dir);
+
+# Get filenames of all files in working direcotry
+opendir(IN,$dir) or die "Cannot read $dir";
+my @files = grep { -f $_ } readdir(IN);
+closedir(IN);
+
+# Loop over files to match LS-DYNA files to remove
+foreach my $file (@files)
+{
+    # In dubio pro reo
+    my $killme = 0;
+    foreach my $testin ( @incl )
+    {
+        # Match file against regex to include
+        if ($file =~ /$testin/)
+        {
+            # Enable kill flag
+            $killme = 1;
+            foreach my $testout (@excl)
+            {
+                # Match identified file for regex to exclude
+                if ( $file =~ /$testout/ )
+                {
+                    # Gratiam ante rectum
+                    $killme = 0;
+                    last;
+                }
+            }
+            push @kill, $file if $killme;
+            last;
+        }
+    }
+    push @keep, $file unless $killme;
+}
+
+# Remove dashes
+shift @kill if scalar @kill > 1;
+shift @keep if scalar @keep > 1;
+
+# Abort unless no files identified
+exit if $kill[0] eq '-';
+
+# Show welcome message
+printf "\n" .
+    "This is %s, a perl script to clean LS-DYNA working directories\n" .
+    "built %s\n\n",
+        uc($Script),
+        strftime("%Y/%m/%d",localtime(stat($0)->mtime));
+
+# Show identified files
+print "Files marked for deletion:\n  ",
+  ( join "\n  ", sort @kill ), "\n\nFiles ignored:\n  ",
+  ( join "\n  ", sort @keep ), "\n";
+
+# Start interactive user dialogue
+my $answer = '';
+if ($force) { $answer = 'y'; } else { print "\n"; }
+
+# Repeat if user input is invalid
+unless ($answer =~ m/^(?:y|n)/i)
+{
+    print "REMOVE MARKED FILES [y] ? ";
+    while ($answer !~ m/^(?:y|n)/i)
+    {
+        ReadMode 4;
+        while (not defined ($answer = ReadKey(-1))) {}
+        ReadMode 0;
+        $answer = 'y' unless $answer;
+    }
+    print "$answer\n";
+}
+
+# Granted permission to remove files
+if ($answer =~ m/^(?:y)/i)
+{
+    # Print newline
+    print "\n";
+
+    # Count total file size
+    my $bytes = 0;
+
+    # Remove flagged files
+    foreach my $file (@kill)
+    {
+        $bytes += stat($file)->size;
+        unlink $file or die "Cannot remove $file";
+    }
+
+    # Final user message
+    printf "Successfully removed %d files (%d bytes)\n", scalar @kill, $bytes
+        if @kill or @keep;
+}
+
+
+__END__
+
+
+=head1 NAME
+
+dynaclean - Purge DYNA working directories
+
+
+=head1 SYNOPSIS
+
+B<dynaclean> [I<options>]
+
+
+=head1 OPTIONS
+
+=over 4
+
+=item B<-d>, B<--dir>=F<path>
+
+change working directory.
+
+=item B<-i>, B<--include>=I<regex>
+
+specify a comma-separated list of regular expressions to be added to the list of LS-DYNA output files to search for.
+
+=item B<-x>, B<--exclude>=I<regex>
+
+excludes files matching the given comma-separated list of regular expressions from the list of LS-DYNA files.
+
+=item B<-f>, B<--force>
+
+suppresses interactive mode.
+
+=item B<--man>
+
+Prints the manual page and exits.
+
+=item B<-h>, B<--help>
+
+Prints a brief help message and exits.
+
+=back
+
+
+=head1 DESCRIPTION
+
+This script parses a LS-DYNA working directory for output files and removes them.  The local configuration files F<PREFIX/etc/dynaclean.allow> and F<PREFIX/etc/dynaclean.deny> hold Perl regular expressions to match LS-DYNA results files to include or to exclude from the list of files to be deleted.  The user can define additional settings using the configuration files F<$HOME/.dynaclean.allow> and F<$HOME/.dynaclean.deny> to supercede the local settings.  Each line holds exactly one regular expression.  Empty lines or lines starting with a number sign (#) will be ignored.
+
+=head1 HISTORY
+
+ 2012-02-06  Original version
+ 2016-06-17  Bug fixes
+ 2022-05-09  Add config file
+ 2022-12-01  Add exclude option, rename mask option
+ 2023-03-10  Added local and users' configuration files
+ 2023-08-16  Merge with repository `dynatools`
+
+
+=head1 AUTHOR
+
+ Matthias Boljen
+
+
+=head1 COPYRIGHT AND LICENSE
+
+MIT License
+
+Copyright (c) 2021-2024 Matthias Boljen
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+=cut

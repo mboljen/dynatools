@@ -1,0 +1,471 @@
+#!/usr/bin/env perl
+#
+# Created:         Sat 2025-04-26 08:16:36 CEST (boljen)
+# Last Modified:   Thu 2026-08-20 22:51:23 CEST (boljen)
+#
+# dynatimer:
+#     Estimates estimated timestamp of termination of a running LS-DYNA job by given d3hsp logfile
+
+use warnings;
+use strict;
+
+use Benchmark qw(:all);
+use Cwd;
+use Data::Dumper;
+use File::ReadBackwards;
+use List::Util qw(max min);
+use Getopt::Long;
+use Pod::Usage;
+use POSIX qw(strftime);
+use Regexp::Common qw(number);
+use Math::Round qw(nearest);
+use Statistics::LineFit;
+use Time::Local qw(timelocal_posix timegm_posix);
+use Time::Piece;
+use Text::Trim;
+
+# Disable buffering
+$|++;
+
+# Local variables
+my ($man,$help,$verbose,$threshold,$max,$logfile,$begtim,$endtim,$curtim,$ncpu,@query) = qw(0 0 0 0.7 10 d3hsp);
+
+# LS-DYNA job directory
+my $dir = getcwd;
+
+# Process options
+GetOptions(
+    'C|directory=s' => \$dir,
+    'i|logfile=s'   => \$logfile,
+    'b|begtim=f'    => \$begtim,
+    'e|endtim=f'    => \$endtim,
+    'n|ncpu=i'      => \$ncpu,
+    't|threshold=f' => \$threshold,
+    'm|max=i'       => \$max,
+    'q|query=s'     => \@query,
+    'v|verbose!'    => \$verbose,
+    'help|?'        => \$help,
+    'man'           => \$man,
+) or pod2usage(2);
+
+# Display help
+pod2usage(1) if $help;
+pod2usage(-exitval => 0, -verbose => 2) if $man;
+
+# Change to given LS-DYNA directory
+if ($dir ne getcwd) { chdir $dir or die "Failed to chdir: $!"; }
+
+# Check if d3hsp and messag files exist in current working directory
+die "Cannot find '$logfile'" if defined $logfile and not -f $logfile;
+
+# Assert valid R2 threshold
+die "Threshold needs to be between 0 and 1, got $threshold" unless $threshold >= 0 and $threshold <= 1;
+
+# Handle comma-separated list of queries
+@query = split(/,/, join(',', @query));
+
+# Benchmark times
+my @times = ( Benchmark->new ); # ------------------------------------------------ T0
+
+# Open logfile to auto-detect of BEGTIM and ENDTIM
+open (my $fh, '<', $logfile) or die "Cannot open '$logfile' for reading: $!";
+
+# Loop over messag to auto-detect detect start and termination time
+while (defined(my $line = <$fh>))
+{
+    # Skip remainder if BEGTIM and ENDTIM are defined
+    last if defined $begtim and defined $endtim and defined $ncpu;
+
+    # Auto-detect BEGTIM unless defined
+    if (not defined $begtim and $line =~ m/^\s+start time\.+\s+($RE{num}{real})/)
+    {
+        $begtim = $1;
+        next;
+    }
+
+    # Auto-detect ENDTIM unless defined
+    if (not defined $endtim and $line =~ m/^\s+termination time\.+\s+($RE{num}{real})/)
+    {
+        $endtim = $1;
+        next;
+    }
+
+    # Auto-detect NCPUS unless defined
+    if (not defined $ncpu and $line =~ m/^\s+number of cpus for parallel computations\.+\s+($RE{num}{int})/)
+    {
+        $ncpu = $1;
+        next;
+    }
+}
+
+# Close D3HSP file
+close($fh) or die "Cannot close '$logfile': $!";
+
+# Terminate unless BEGTIM and ENDTIM defined
+die "Auto-detection of BEGTIM failed" unless defined $begtim;
+die "Auto-detection of ENDTIM failed" unless defined $endtim;
+
+# Global registers
+my ($dat,$status,$start,$end,$elapsed,$ncycle);
+
+# File Handle to read logfile backwards (latest messages first)
+my $bw = File::ReadBackwards->new($logfile) or die "Cannot open '$logfile' for reading: $!";
+
+# Loop over file line by line backwards
+until ( $bw->eof )
+{
+    # Extract line
+    my $line = $bw->readline;
+
+    # Remove trailing newline
+    chomp($line);
+
+    # Match valid lines types
+    if ($line =~ m/flush i\/o buffers/ or
+        $line =~ m/write d3plot file/)
+    {
+        # Stop parsing if enough points found
+        last if scalar keys %{$dat} >= $max;
+
+        # Grep cycle number, current problem time and current time step
+        my ($cycle,$t,$dt) =
+           ($line =~ m/^\s*($RE{num}{int}) t ($RE{num}{real}) dt ($RE{num}{real}) /);
+
+        # Proceed to next line unless match
+        next unless defined $cycle and defined $t;
+
+        # Ignore if time information already present
+        next if exists $dat->{$t};
+
+        # Set number of cycles unless defined
+        $ncycle = $cycle if not defined $ncycle or $cycle > $ncycle;
+
+        # Set current problem time unless defined
+        $curtim = $t if not defined $curtim or $t > $curtim;
+
+        # Get POSTMATCH
+        my $remainder = $';
+
+        # Grep timestamp
+        my ($ts) = ($remainder =~ m/(\d{2}\/\d{2}\/\d{2}\s\d{2}:\d{2}:\d{2})$/);
+
+        # Proceed to next line unless match
+        next unless defined $ts;
+
+        # Get PREMATCH
+        my $mess = $`;
+
+        # Convert timestamp to Time::Piece object
+        my $tp = localtime->strptime($ts,'%m/%d/%y %H:%M:%S');
+
+        # Store Unix time from Time::Piece object
+        $dat->{$t} = $tp->epoch;
+
+        # Nothing more to expect when lowest possible cycle number is found
+        last if $cycle == 1;
+    }
+
+    # Check for normal termination message
+    if ($line =~ m/N o r m a l    t e r m i n a t i o n/ and not defined $status)
+    {
+        $status = 'ok';
+        next;
+    }
+
+    # Check for error termination message
+    if ($line =~ m/E r r o r   t e r m i n a t i o n/ and not defined $status)
+    {
+        $status = 'error';
+        next;
+    }
+
+    # Check for start/end timestamps
+    if ($line =~ m/^\s*(Start|End) time\s+(\d{2}\/\d{2}\/\d{4}\s\d{2}:\d{2}:\d{2})\s*$/i)
+    {
+        # Grep timestamp
+        my $tp = localtime->strptime($2, '%m/%d/%Y %H:%M:%S') if defined $2;
+
+        #
+        if (defined $tp)
+        {
+            if ($1 eq 'Start')
+            {
+                $start = $tp->epoch;
+            }
+            elsif ($1 eq 'End')
+            {
+                $end = $tp->epoch;
+            }
+        }
+
+        #
+        next;
+    }
+
+    # Check for current problem time
+    if ($line =~ m/^\sProblem time\s+=\s+($RE{num}{real})/)
+    {
+        #
+        $curtim = $2 if defined $2;
+        #
+        next;
+    }
+
+    # Check for elapsed seconds (if available)
+    if ($line =~ m/^\sElapsed time\s+($RE{num}{int}) seconds for\s+($RE{num}{int}) cycles\s/)
+    {
+        #
+        $elapsed = $1;
+        $ncycle = $2;
+
+        #
+        next;
+    }
+
+}
+
+# Set status unless already defined
+$status = ($bw->eof or keys %{$dat} > 1) ? 'running' : 'undef' if not defined $status;
+
+# Flag to mark completed jobs
+my $done = $status =~ m/^(?:ok|failed)$/i;
+
+# Handler for time points
+my (@x,@y);
+
+# Sort points chronologically (removing duplicates)
+for my $key ( sort { $a <=> $b } keys %{$dat} )
+{
+    push @x, $key;
+    push @y, $dat->{$key};
+}
+
+if (not keys %{$dat} > 1)
+{
+    #
+    die "Too few points, stopped";
+}
+
+# Declare LineFit object and assign data
+my $linefit = Statistics::LineFit->new();
+$linefit->setData(\@x,\@y) or die "Invalid regression data";
+
+# Exit if regression failed or R2 does not meet threshold
+die "Regression failed"
+    unless defined $linefit->rSquared()
+               and $linefit->rSquared() > $threshold;
+
+# Return the slope and the y intercept
+my ($b,$m) = $linefit->coefficients();
+
+# Get square of correlation coefficient and mean squared error
+my ($r2,$msqerr) = ($linefit->rSquared(),$linefit->meanSqError());
+
+#
+my $frac = ( $curtim - $begtim ) / ( $endtim - $begtim ) * 100;
+
+# Estimate start time based on regression
+$start = $m * $begtim + $b unless defined $start;
+
+# Estimate end time based on regression
+$end = $m * $endtim + $b unless defined $end;
+
+#
+my $now = keys %{$dat} > 1 ? $y[-1] : localtime->epoch();
+
+#
+$elapsed = min($now, $end) - $start unless defined $elapsed;
+
+# Total duration
+my $total = $end - $start;
+
+# Remaining duration
+my $remain = $total - $elapsed;
+
+# Replace performance indicator with detected timestamp information
+$m = $elapsed / min($curtim, $endtim - $begtim) if $done;
+
+# Number of digits of total duration
+my $dig = max(length(sprintf("%d", $total)),length(sprintf("%d", $m)));
+
+if ($verbose)
+{
+    # Regression stats
+    printf "Regression stats  = %d lines extracted, R2 %g, mean square error %g\n", scalar @x, $r2, $msqerr;
+
+    #
+    printf "Problem time      = %.3g time units [%.3g:%.3g]\n", $curtim, $begtim, $endtim;
+
+    # Print durations
+    printf "Wallclock elapsed = %s %".($dig+7)."s %5.1f%%\n", human($elapsed), sprintf("(%d secs)", $elapsed), nearest(0.1, $frac);
+    printf "Wallclock remain  = %s %".($dig+7)."s %5.1f%%\n", human($remain),  sprintf("(%d secs)", $remain), 100 - nearest(0.1, $frac);
+    printf "Wallclock total   = %s %".($dig+7)."s %5.1f%%\n", human($total),   sprintf("(%d secs)", $total), 100;
+
+    # Processing speed and job status
+    printf "Performance stats = %s %".($dig+7)."s ptu on %d procs (%s)\n", human($m), sprintf("(%d secs)", $m), $ncpu, $status;
+
+    # Print timestamps
+    printf "Departure time    = %s (Unix time %d)\n", strftime("%a %x %T %Z", localtime($start)), $start;
+    printf "Latest time       = %s (Unix time %d)\n", strftime("%a %x %T %Z", localtime($y[-1])), $y[-1];
+    printf "Time of arrival   = %s (Unix time %d)\n", strftime("%a %x %T %Z", localtime($end)),   $end;
+
+}
+else
+{
+    #
+    printf "t %.3g [%.3g:%.3g]; e %d (%s) [%d%%]; r %d (%s) [%d%%]; p %d (%s) ptu on %d procs (%s)\n",
+        $curtim, $begtim, $endtim,
+        $elapsed, human($elapsed), nearest(1,$frac), $remain, human($remain), 100 - nearest(1,$frac),
+        $m, human($m), $ncpu, $status;
+}
+
+#
+foreach my $query (@query)
+{
+    #
+    #   my $mode = 0;
+    #   my $val = 0;
+
+    #f ($query =~ m/^($RE{num}{real})$/)
+    #{
+    #    # Use value as absolute problem time in time unit
+    #    $mode = 1;
+    #    $val = $1;
+    #}
+
+
+    #$mode = 2 if $query =~ m
+    #          or $query =~ m/\
+    #next unless $query =~ m/^$RE{num}{real}$/ or
+    #            $query =~ m/^$RE{num}{int}\%$/;
+
+}
+
+
+
+push @times, Benchmark->new; # -------------------------------------------------- T3
+
+#
+printf "Time required to extract information = %s\n", trim(timestr(timediff($times[-1],$times[0]))) if $verbose;
+
+
+sub human
+{
+    #
+    my $sectotal = $_[0];
+
+    #
+    my $day  = int( $sectotal / 60 / 60 / 24 );
+    my $hour = ( $sectotal / 60 / 60)  % 24;
+    my $min  = ( $sectotal / 60 ) % 60;
+    my $sec  = $sectotal % 60;
+
+    #
+    my $result = sprintf("%02d", $sec);
+
+    #
+    $result = sprintf("%02d", $min)  . ':' . $result; # if $min  > 0 or $hour > 0 or $day > 0;
+    $result = sprintf("%02d", $hour) . ':' . $result; # if $hour > 0 or $day > 0;
+    $result = sprintf("%d", $day)    . '-' . $result; # if $day  > 0;
+
+    #
+    $result;
+}
+
+
+__END__
+
+=head1 NAME
+
+dynatimer - Predicts the termination timestamp of running LS-DYNA jobs
+
+=head1 SYNOPSIS
+
+B<dynatimer> [ I<options> ]
+
+=head1 OPTIONS
+
+=over 4
+
+=item B<-C> F<path>, B<--directory>=F<path>
+
+Changes to LS-DYNA simulation folder (default: current directory).
+
+=item B<-i> F<filename>, B<--logfile>=F<filename>
+
+Changes the filename of the LS-DYNA logfile (default: C<d3hsp>).
+
+=item B<-b> I<time>, B<--begtim>=I<time>
+
+Sets the start time of the LS-DYNA job (default: auto-detect).
+
+=item B<-e> I<time>, B<--endtim>=I<time>
+
+Sets the termination time of the LS-DYNA job (default: auto-detect).
+
+=item B<-n> I<number>, B<--ncpu>=<number>
+
+Sets the number of CPUs for parallel computations (default: auto-detect).
+
+=item B<-t> I<number>, B<--threshold>=I<number>
+
+Sets the threshold for admissible R2 (default: 0.70).
+
+=item B<-m> I<number>, B<--max>=I<number>
+
+Greps the latest I<num> status messages (default: 10).
+
+=item B<-q> I<list>, B<--query>=I<list>
+
+Submits query for one or multiple points separated by commas.  One point is either a absolut problem time (given in seconds or in HH:MM:SS format) or a percent with suffix C<%>.
+
+=item B<-v>, B<--verbose>
+
+Enables verbose output.
+
+=item B<--man>
+
+Prints the manual page and exits.
+
+=item B<--help>
+
+Prints a brief help message and exits.
+
+=back
+
+=head1 DESCRIPTION
+
+Predicts the termination timestamp of the LS-DYNA job in the current working directory.
+
+=head1 HISTORY
+
+ 2025-04-29  Original version
+ 2025-10-15  Improved speed of I/O processing
+ 2025-10-16  Added benchmark statistics
+ 2026-06-19  Added estimated total duration
+ 2026-08-07  Added elapsed time
+ 2026-08-10  Added oneline summary
+
+=head1 MIT LICENSE
+
+Copyright 2025, 2026 by Matthias Boljen
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+=cut

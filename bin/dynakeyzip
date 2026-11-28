@@ -1,0 +1,148 @@
+#!/usr/bin/env bash
+#
+# Created:         Wed 2024-11-13 19:42:02 CET (boljen)
+# Last Modified:   Sa 2026-11-28 07:09:53 CET (boljen)
+#
+# dynakeyzip:
+#    Parse `d3hsp` file and zip all included keyfiles
+
+set -euo pipefail
+
+# Help text
+usage() {
+>&2 cat << EOF
+
+Usage: dynakeyzip [OPTION]...
+
+Parse D3HSP file and zip all included keyfiles.
+
+Options:
+  -d, --dir=PATH      Change working directory
+  -i, --in=NAME       Set filename explicitly (default: d3hsp)
+  -p, --prefix=VALUE  Set prefix of ZIP archive (default: dynakeyzip)
+  -h, --help          Show this help message and exit
+EOF
+}
+
+# Echo error messages on STDERR
+echoerr() { cat <<< "$@" 1>&2; }
+
+# Initialization
+DIR=$(pwd)
+PREFIX=
+INFILE=d3hsp
+
+#
+if ! args=$(getopt -a -o d:i:p:h --long dir:,in:,prefix:,help -- "$@")
+then
+    echoerr "Error processing command line options"
+    usage
+    exit 1
+fi
+
+# Process command line options
+eval set -- "$args"
+while :
+do
+    case $1 in
+        -d | --dir)    DIR=$2;    shift 2;;
+        -i | --in)     INFILE=$2; shift 2;;
+        -p | --prefix) PREFIX=$2; shift 2;;
+        -h | --help)   usage; shift; exit 0;;
+        # -- means the end of the arguments; drop this, and terminate while loop
+        --) shift; break;;
+        *) echoerr "Unsupported option: $1"; usage; shift; exit 1;;
+    esac
+done
+
+# Set defaults
+[ -z "$INFILE" ] && INFILE=d3hsp
+[ -z "$PREFIX" ] && PREFIX=dynakeyzip
+[ -z "$DIR"    ] && DIR=$(pwd)
+
+# Check if working directory exists
+if [ ! -d "$DIR" ]
+then
+    echo "$DIR not found, quit"
+    exit 1
+fi
+
+# Change working directory
+cd $DIR
+
+# Check existence of INFILE
+if [ ! -f "$INFILE" ]
+then
+    echo "$INFILE not found, quit"
+    exit 1
+fi
+
+# Fetch date and time from D3HSP
+date=$(grep -P 'Date:' "$INFILE" | awk '{print $2}')
+time=$(grep -P 'Date:' "$INFILE" | awk '{print $4}')
+
+# Set timestamp
+timestamp=$(date -d "$date $time" "+%Y%m%d-%H%M")
+
+# Read input file and all included files from d3hsp
+readarray -t rawlist < <(grep -oP '^\s(Open include|Input) file:\s\K.*' "$INFILE" | sed -e 's/[[:blank:]]*$//' )
+
+# Remove duplicate files
+filelist=()
+while IFS= read -r -d '' file
+do
+    if [ -f "$file" ]
+    then
+        filelist+=($(realpath "$file"))
+    fi
+done < <(printf "%s\0" "${rawlist[@]}" | sort -uz)
+
+# https://stackoverflow.com/posts/12341334
+longest_common_prefix()
+{
+    declare -a names
+    declare -a parts
+    declare i=0
+
+    names=("$@")
+    name="$1"
+    while x=$(dirname "$name"); [ "$x" != "/" ]
+    do
+        parts[$i]="$x"
+        i=$(($i + 1))
+        name="$x"
+    done
+
+    for prefix in "${parts[@]}" /
+    do
+        for name in "${names[@]}"
+        do
+            if [ "${name#$prefix/}" = "${name}" ]
+            then continue 2
+            fi
+        done
+        echo "$prefix"
+        break
+    done
+}
+
+# Determine common basepath
+basepath=$(longest_common_prefix "${filelist[@]}")
+
+# Convert filelist from absolute to relative filenames wrt basepath
+for i in ${!filelist[@]}
+do
+    filelist[$i]=$(realpath --relative-base $basepath ${filelist[$i]})
+done
+
+# Save current directory
+outdir=$(pwd)
+
+# Change directory to basepath
+cd $basepath
+
+# Name of ZIPfile
+zipfile="$PREFIX-$timestamp"
+
+# Run ZIP on filelist
+zip -T -v "$outdir/$zipfile" "${filelist[@]}"
